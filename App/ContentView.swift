@@ -534,9 +534,17 @@ struct ContentView: View {
                     .textSelection(.enabled)
                 }
             } else {
-                Text(controller.vpnFailure ?? controller.diagnosticsNote ?? controller.diagnosticHint)
-                    .font(.caption2)
-                    .foregroundStyle(palette.subText)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(controller.vpnFailure ?? controller.diagnosticsNote ?? controller.diagnosticHint)
+                    // v103：VPN 失败时附上可操作的下一步提示。
+                    if let hint = controller.vpnFailureHint {
+                        Text(hint)
+                            .foregroundStyle(palette.accent)
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(palette.subText)
+                .textSelection(.enabled)
             }
             Divider().overlay(palette.stroke)
             if controller.currentIP == nil, let note = controller.currentIPNote {

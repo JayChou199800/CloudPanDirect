@@ -103,14 +103,17 @@ final class TunnelController: ObservableObject {
         let generation = operationGeneration
         do {
             let providerID = try embeddedProviderIdentifier()
-            let existing = try await readManager(providerID: providerID)
+            // v103：App 冷启动时的读取失败不该被当成致命错误刷到界面
+            // （以前它直接把「读取现有 VPN 配置失败」钉在 vpnFailure 上，用户一进 App 就看见红字）。
+            let existing = try? await readManager(providerID: providerID)
             guard !isBusy, generation == operationGeneration else { return }
             manager = existing
             refreshStatus()
         } catch {
             guard !isBusy, generation == operationGeneration else { return }
-            vpnFailure = describe(error, stage: "读取现有 VPN 配置")
-            ProxyLog.error(vpnFailure ?? "读取现有 VPN 配置失败")
+            // 只记日志，不上界面；真正点「开始免流」时才会校验配置并展示结果。
+            ProxyLog.info("启动时读取 VPN 配置失败（不影响使用）：\((error as NSError).localizedDescription)")
+            refreshStatus()
         }
     }
 
@@ -127,7 +130,18 @@ final class TunnelController: ObservableObject {
         do {
             let providerID = try embeddedProviderIdentifier()
             stage = "读取现有 VPN 配置"
-            let existing = try await readManager(providerID: providerID)
+            // v103：首次安装后（尤其 TrollStore / 免签环境）VPN 配置还不存在，
+            // loadAllFromPreferences 返回空数组是正常状态，不能当成失败。
+            // 这里不再让读取错误直接中断启动：读取失败或为空都继续走「新建配置」路径。
+            let existing: NETunnelProviderManager?
+            do {
+                existing = try await readManager(providerID: providerID)
+            } catch {
+                // 读取失败（常见于描述文件权限未就绪 / 首次冷启动）按"无现有配置"处理，
+                // 后面 saveToPreferences 若仍失败，会带着真实阶段与错误码报出来。
+                ProxyLog.info("读取现有 VPN 配置失败（按无配置继续）：\((error as NSError).localizedDescription)")
+                existing = nil
+            }
             guard generation == operationGeneration, !Task.isCancelled else { return false }
             let target = existing ?? NETunnelProviderManager()
             switch target.connection.status {
@@ -741,7 +755,7 @@ final class TunnelController: ObservableObject {
 
     func refreshDiagnostics() async {
         // v85：App 被杀后重启时 manager 可能是 nil，先自己重新加载一次，不再干等。
-        // 只读：刷新界面只重新读取已有配置，不创建、不改写用户的 VPN 配置。
+        // v103：只读重新加载 —— 不创建、不改写用户已有的 VPN 配置。
         if manager == nil, let providerID = try? embeddedProviderIdentifier() {
             manager = try? await readManager(providerID: providerID)
         }
@@ -1077,10 +1091,24 @@ final class TunnelController: ObservableObject {
             case 6: summary = "VPN 配置未知。"
             default: summary = "系统返回未知 VPN 错误。"
             }
+        } else if ns.domain == "CloudPanDirect.Build" {
+            summary = ns.localizedDescription
         } else {
             summary = ns.localizedDescription
         }
         return "\(stage)失败：\(summary) [\(ns.domain) / \(ns.code)]"
+    }
+
+    /// v103：给出「下一步怎么走」的可操作提示，随 vpnFailure 一起展示。
+    var vpnFailureHint: String? {
+        guard let vpnFailure else { return nil }
+        if vpnFailure.contains("NEVPNErrorDomain / 5") || vpnFailure.contains("读取") {
+            return "可尝试：杀掉 App 重开再点一次开始免流；首次保存配置时 iOS 会弹 VPN 授权弹窗，务必点「允许」；若始终失败，请检查安装方式（TrollStore 可用其完整权限）或重签证书是否带网络扩展能力。"
+        }
+        if vpnFailure.contains("NEVPNErrorDomain / 1") || vpnFailure.contains("NEVPNErrorDomain / 4") {
+            return "可尝试：先删除旧的 VPN 配置（设置 → 通用 → VPN 与设备管理），重启手机后再试。"
+        }
+        return nil
     }
 }
 
