@@ -3,6 +3,7 @@ import Foundation
 import UserNotifications
 import Network
 import NetworkExtension
+import Security
 import UIKit
 
 /// App 侧对隧道的控制：安装/更新 VPN 配置、启动与停止、观察连接状态。
@@ -19,6 +20,9 @@ final class TunnelController: ObservableObject {
     @Published private(set) var diagnostics: TunnelDiagnostics?
     /// v85：读诊断失败的真实原因（界面直接显示，不再永远停在「正在读隧道计数」）。
     @Published private(set) var diagnosticsNote: String?
+    /// v104：当前安装方式是否真的带上了「网络扩展(Packet Tunnel)」授权。
+    /// 免费证书 / 普通免签安装通常没有，这会让保存 VPN 配置直接失败（NEVPNErrorDomain/5）。
+    @Published private(set) var networkExtensionEntitled: Bool = TunnelController.checkNetworkExtensionEntitlement()
     @Published private(set) var scope: ProxyScope = ProxyScopePreference.current
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
     @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
@@ -167,13 +171,13 @@ final class TunnelController: ObservableObject {
             target.isEnabled = true
 
             stage = "保存 VPN 配置"
-            try await target.saveToPreferences()
+            let installed = try await savePreferencesRecovering(target, providerID: providerID)
             stage = "重新读取 VPN 配置"
-            try await target.loadFromPreferences()
+            try await installed.loadFromPreferences()
             guard generation == operationGeneration, !Task.isCancelled else { return false }
-            manager = target
+            manager = installed
             stage = "启动 VPN 隧道"
-            try target.connection.startVPNTunnel()
+            try installed.connection.startVPNTunnel()
             refreshStatus()
             return true
         } catch {
@@ -289,6 +293,51 @@ final class TunnelController: ObservableObject {
         return mine.first(where: { [.connected, .connecting, .reasserting, .disconnecting].contains($0.connection.status) })
             ?? mine.first(where: { $0.isEnabled })
             ?? mine.first
+    }
+
+    /// v104：检查当前进程自身的网络扩展授权。
+    /// NEVPNErrorDomain/5（配置读写失败）最常见的原因就是安装方式没把该授权带进来。
+    nonisolated static func checkNetworkExtensionEntitlement() -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil),
+              let value = SecTaskCopyValueForEntitlement(
+                task,
+                "com.apple.developer.networking.networkextension" as CFString,
+                nil
+              ) else { return false }
+        if let list = value as? [String] { return list.contains("packet-tunnel-provider") }
+        return false
+    }
+
+    /// v104：保存 VPN 配置。错误 5 常见于「同名残留配置损坏」：
+    /// 只清掉本 App 自己的同名配置后重新建一份再试一次，不动其它 App 的 VPN。
+    private func savePreferencesRecovering(
+        _ target: NETunnelProviderManager,
+        providerID: String
+    ) async throws -> NETunnelProviderManager {
+        do {
+            try await target.saveToPreferences()
+            return target
+        } catch {
+            let ns = error as NSError
+            guard ns.domain == NEVPNErrorDomain, ns.code == 5 else { throw error }
+            ProxyLog.info("保存 VPN 配置失败（NEVPNErrorDomain/5），清理同名残留配置后重试")
+            if let all = try? await NETunnelProviderManager.loadAllFromPreferences() {
+                for stale in all where
+                    (stale.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID {
+                    try? await stale.removeFromPreferences()
+                }
+            }
+            let fresh = NETunnelProviderManager()
+            let proto = NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = providerID
+            proto.serverAddress = TunnelConstants.tunnelAddress
+            proto.providerConfiguration = providerConfiguration(scope: scope)
+            fresh.protocolConfiguration = proto
+            fresh.localizedDescription = config.name
+            fresh.isEnabled = true
+            try await fresh.saveToPreferences()
+            return fresh
+        }
     }
 
     private func providerConfiguration(scope: ProxyScope) -> [String: Any] {
@@ -1102,8 +1151,14 @@ final class TunnelController: ObservableObject {
     /// v103：给出「下一步怎么走」的可操作提示，随 vpnFailure 一起展示。
     var vpnFailureHint: String? {
         guard let vpnFailure else { return nil }
-        if vpnFailure.contains("NEVPNErrorDomain / 5") || vpnFailure.contains("读取") {
-            return "可尝试：杀掉 App 重开再点一次开始免流；首次保存配置时 iOS 会弹 VPN 授权弹窗，务必点「允许」；若始终失败，请检查安装方式（TrollStore 可用其完整权限）或重签证书是否带网络扩展能力。"
+        if !networkExtensionEntitled {
+            return "当前安装方式没有给 App 授予「网络扩展(Packet Tunnel)」权限（诊断里显示“网络扩展授权：没有”）。这是 NEVPNErrorDomain/5 最常见的原因：免费 Apple ID 证书无法开通该能力，普通免签安装也不会带上。请改用 TrollStore（iOS ≤16.6.1）安装本包，或用带 Network Extensions 能力的付费证书重签。"
+        }
+        if vpnFailure.contains("NEVPNErrorDomain / 5") {
+            return "已尝试自动清理同名残留 VPN 配置。若仍失败：到 设置 → 通用 → VPN 与设备管理 删除「云盘直连」条目，重启手机后再点开始免流；首次保存时务必在系统弹窗点「允许」。"
+        }
+        if vpnFailure.contains("读取") {
+            return "可尝试：杀掉 App 重开再点一次开始免流；首次保存配置时 iOS 会弹 VPN 授权弹窗，务必点「允许」。"
         }
         if vpnFailure.contains("NEVPNErrorDomain / 1") || vpnFailure.contains("NEVPNErrorDomain / 4") {
             return "可尝试：先删除旧的 VPN 配置（设置 → 通用 → VPN 与设备管理），重启手机后再试。"

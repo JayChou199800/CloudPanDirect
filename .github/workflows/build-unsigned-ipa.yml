@@ -30,9 +30,43 @@ jobs:
           set -euo pipefail
           mkdir -p build/ipa/Payload
           cp -R "build/CloudPanDirect.xcarchive/Products/Applications/CloudPanDirect.app" build/ipa/Payload/
-          cd build/ipa && zip -qry ../CloudPanDirect-unsigned.ipa Payload
+      # v104：给两个 Mach-O 注入网络扩展 + App Group 授权（ldid 伪签名）。
+      # 免费证书 / 普通免签安装拿不到 packet-tunnel-provider，保存 VPN 配置会报 NEVPNErrorDomain/5；
+      # TrollStore 会保留这里写入的 entitlements，因此这样出的包装上后 VPN 才能真正可用。
+      - name: Embed entitlements with ldid
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" = "arm64" ]; then LDID_ASSET=ldid_macosx_arm64; else LDID_ASSET=ldid_macosx_x86_64; fi
+          curl -fsSL -o /tmp/ldid "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/$LDID_ASSET"
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          APP="build/ipa/Payload/CloudPanDirect.app"
+          EXT="$APP/PlugIns/CloudPanDirectTunnel.appex"
+          ldid -Sci/app.entitlements "$APP/CloudPanDirect"
+          ldid -Sci/ext.entitlements "$EXT/CloudPanDirectTunnel"
+          echo "--- app entitlements ---"
+          ldid -e "$APP/CloudPanDirect" | grep -q 'packet-tunnel-provider'
+          ldid -e "$APP/CloudPanDirect" | grep -q 'group.97e2c3b828256b4e.1'
+          echo "--- ext entitlements ---"
+          ldid -e "$EXT/CloudPanDirectTunnel" | grep -q 'packet-tunnel-provider'
+          ldid -e "$EXT/CloudPanDirectTunnel" | grep -q 'group.97e2c3b828256b4e.1'
+      - name: Repackage IPA
+        run: |
+          set -euo pipefail
+          cd build/ipa
+          rm -f ../CloudPanDirect-unsigned.ipa
+          zip -qry ../CloudPanDirect-unsigned.ipa Payload
       - name: Verify extension embedded
         run: unzip -l build/CloudPanDirect-unsigned.ipa | grep 'PlugIns/.*appex'
+      - name: Verify entitlements in packaged IPA
+        run: |
+          set -euo pipefail
+          rm -rf build/verify && mkdir -p build/verify
+          unzip -q build/CloudPanDirect-unsigned.ipa -d build/verify
+          ldid -e "build/verify/Payload/CloudPanDirect.app/PlugIns/CloudPanDirectTunnel.appex/CloudPanDirectTunnel" > build/ext.ent.plist
+          grep -q 'packet-tunnel-provider' build/ext.ent.plist
+          grep -q 'group.97e2c3b828256b4e.1' build/ext.ent.plist
+          echo "entitlements ok"
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:

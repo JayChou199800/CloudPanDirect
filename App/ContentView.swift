@@ -480,6 +480,8 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 if showingDiagDetail {
                     VStack(alignment: .leading, spacing: 4) {
+                        Text("网络扩展授权：\(controller.networkExtensionEntitled ? "有" : "没有")")
+                            .foregroundStyle(controller.networkExtensionEntitled ? palette.subText : palette.warn)
                         Text("App Group：\(controller.appGroupAvailable ? "可用" : "不可用")")
                         Text("扩展运行：\(d.running ? "是" : "否")")
                         Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
