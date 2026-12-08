@@ -741,7 +741,10 @@ final class TunnelController: ObservableObject {
 
     func refreshDiagnostics() async {
         // v85：App 被杀后重启时 manager 可能是 nil，先自己重新加载一次，不再干等。
-        if manager == nil { _ = try? await loadOrCreateManager() }
+        // 只读：刷新界面只重新读取已有配置，不创建、不改写用户的 VPN 配置。
+        if manager == nil, let providerID = try? embeddedProviderIdentifier() {
+            manager = try? await readManager(providerID: providerID)
+        }
         guard let manager, let session = manager.connection as? NETunnelProviderSession else {
             if diagnostics == nil {
                 diagnostics = TunnelDiagnostics.fallback(config: config,
